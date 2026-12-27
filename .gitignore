@@ -1,0 +1,10 @@
+# Build results
+/build/
+*.dSYM/
+.DS_Store
+
+# Only the code goes to Git. Plans, notes and Claude Code files stay on this Mac.
+/docs/
+/CLAUDE.md
+/CLAUDE.local.md
+/.claude/
