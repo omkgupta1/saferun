@@ -1,5 +1,6 @@
 // Starts a command, waits for it, and reports how it ended.
 #pragma once
+#include <functional>
 #include <string>
 #include <sys/types.h>
 #include <vector>
@@ -10,4 +11,7 @@ struct RunResult {
     bool still_running = false;   // the command ended, but a process it started did not
 };
 
-RunResult run_command(const std::vector<std::string>& command);
+// `before_start` is called when the process group exists, but before the command
+// does anything. So the live view can get ready first. It must not throw.
+RunResult run_command(const std::vector<std::string>& command,
+                      const std::function<void(pid_t group)>& before_start = {});

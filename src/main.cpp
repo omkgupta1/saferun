@@ -1,11 +1,15 @@
 // Reads the command line and calls the right part of SafeRun.
+#include "events.h"
+#include "ipc.h"
 #include "runner.h"
 #include "snapshot.h"
 #include "store.h"
 #include "undo.h"
 #include "util.h"
+#include "watcher.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -25,6 +29,9 @@ void print_help(FILE* out) {
             "  saferun run -- <command>   run a command in this folder\n"
             "  saferun list               show all steps\n"
             "  saferun undo               undo the last step that changed something\n"
+            "  saferun watch              show what a step does, live, and pause or kill it\n"
+            "      --per-second <n>       pause after more than n deleted files in one second (10)\n"
+            "      --per-step <n>         pause after more than n deleted files in one step (25)\n"
             "  saferun help               show this text\n");
 }
 
@@ -44,6 +51,35 @@ void print_changes(const std::vector<Change>& changes) {
         fprintf(stderr, "  %-9s %s\n", word, printable(changes[i].path).c_str());
     }
     if (changes.size() > kMaxLines) fprintf(stderr, "  ... and %zu more\n", changes.size() - kMaxLines);
+}
+
+// We have two independent lists: the comparison of the two copies, and the event
+// log. A file that is only in the first one was changed in a way we don't watch.
+void print_unseen(const Project& project, const std::string& folder, const std::vector<Change>& changes,
+                  const Tree& before, const Tree& after) {
+    LoggedPaths logged = read_event_log(folder + "/events.jsonl");
+    std::vector<std::string> unseen;
+    for (const Change& change : changes) {
+        const Entry* entry = after.find(change.path) ? after.find(change.path) : before.find(change.path);
+        if (entry && entry->kind == EntryKind::folder) continue;
+        if (!logged.covers(project.root + "/" + change.path)) unseen.push_back(change.path);
+    }
+    if (unseen.empty()) return;
+    fprintf(stderr, "saferun: %zu changed files are missing in the live view, for example %s\n", unseen.size(),
+            printable(unseen[0]).c_str());
+}
+
+// Called while the command waits for its start. It must not throw.
+void connect_to_watch(const Project& project, Step& step, WatchConnection& connection, pid_t group) {
+    try {
+        step.process_group = group;
+        save_step(project, step);
+        step.watched = connection.start(
+            {step.number, group, project.root, step_folder(project, step.number), command_text(step)});
+        if (!step.watched && connection.connected()) fprintf(stderr, "saferun: the live view did not answer.\n");
+    } catch (const std::exception& error) {
+        fprintf(stderr, "saferun: %s\n", error.what());
+    }
 }
 
 // SafeRun's own messages go to standard error. Standard output belongs to the
@@ -71,9 +107,17 @@ int run(const std::vector<std::string>& command) {
     }
 
     fprintf(stderr, "Step %d   %s\n", step.number, command_text(step).c_str());
-    RunResult result = run_command(command);
+    WatchConnection connection(watch_socket_path(open_data_folder()));
+    if (!connection.connected()) fprintf(stderr, "No live view. Start it with: saferun watch\n");
+    RunResult result =
+        run_command(command, [&](pid_t group) { connect_to_watch(project, step, connection, group); });
     step.exit_code = result.exit_code;
     step.process_group = result.process_group;
+    if (step.watched) {
+        std::optional<StepSeen> seen = connection.finish();
+        step.watched = seen && seen->lost == 0 && seen->not_understood == 0;
+        if (!step.watched) fprintf(stderr, "saferun: the live view may have missed some files.\n");
+    }
     save_step(project, step);
 
     if (result.still_running) {
@@ -93,6 +137,7 @@ int run(const std::vector<std::string>& command) {
         after.unreadable.insert(step.after_not_saved.begin(), step.after_not_saved.end());
         std::vector<Change> changes = compare(before, after);
         print_changes(changes);
+        if (step.watched) print_unseen(project, folder, changes, before, after);
         fprintf(stderr, "Step %d ended with exit code %d. %zu changes.\n", step.number, step.exit_code, changes.size());
     } catch (const std::exception& error) {
         fprintf(stderr, "saferun: the command ran, but saving its result failed: %s\n", error.what());
@@ -109,6 +154,20 @@ int list() {
         printf("%4d  %s  %-11s  %s\n", step.number, step.started_at.c_str(), result.c_str(), command_text(step).c_str());
     }
     return 0;
+}
+
+// Reads the options of "watch". Returns false if they are wrong.
+bool read_watch_options(const std::vector<std::string>& args, WatchOptions& options) {
+    for (size_t i = 1; i < args.size(); i += 2) {
+        if (i + 1 >= args.size()) return false;
+        char* end = nullptr;
+        long number = strtol(args[i + 1].c_str(), &end, 10);
+        if (*end != '\0' || args[i + 1].empty() || number < 0 || number > 1000000) return false;
+        if (args[i] == "--per-second") options.max_deletes_per_second = static_cast<int>(number);
+        else if (args[i] == "--per-step") options.max_deletes_per_step = static_cast<int>(number);
+        else return false;
+    }
+    return true;
 }
 
 // The default is to keep the file. Without a keyboard we can't ask, so we keep it too.
@@ -140,6 +199,8 @@ int main(int argc, char** argv) {
         }
         if (args[0] == "list" && args.size() == 1) return list();
         if (args[0] == "undo" && args.size() == 1) return undo_last_step(open_project(), ask_user);
+        WatchOptions options;
+        if (args[0] == "watch" && read_watch_options(args, options)) return watch(open_data_folder(), options);
         print_help(stderr);
         return kSafeRunError;
     } catch (const std::exception& error) {

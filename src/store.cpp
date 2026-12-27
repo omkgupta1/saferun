@@ -117,6 +117,12 @@ void make_folder(const std::string& path) {
     fail("mkdir " + path);
 }
 
+std::string open_data_folder() {
+    std::string data = data_home();
+    make_folder(data);
+    return fs::canonical(data).string();
+}
+
 Project open_project() {
     Project project;
     project.root = fs::canonical(fs::current_path()).string();
@@ -130,9 +136,7 @@ Project open_project() {
         }
     }
 
-    std::string data = data_home();
-    make_folder(data);
-    data = fs::canonical(data).string();
+    std::string data = open_data_folder();
     if (contains(project.root, data) || contains(data, project.root)) {
         throw std::runtime_error("refusing to run in " + project.root +
                                  ", because SafeRun keeps its own data there");
@@ -218,6 +222,7 @@ void save_step(const Project& project, const Step& step) {
         {"ended_at", step.ended_at},
         {"exit_code", step.exit_code},
         {"process_group", step.process_group},
+        {"watched", step.watched},
         {"undoes", step.undoes},
         {"before_not_saved", step.before_not_saved},
         {"after_not_saved", step.after_not_saved},
@@ -244,6 +249,7 @@ std::vector<Step> load_steps(const Project& project) {
             step.ended_at = data.at("ended_at");
             step.exit_code = data.at("exit_code");
             step.process_group = data.at("process_group");
+            step.watched = data.value("watched", false);   // Phase 1 did not write this yet
             step.undoes = data.at("undoes");
             step.before_not_saved = data.at("before_not_saved").get<std::vector<std::string>>();
             step.after_not_saved = data.at("after_not_saved").get<std::vector<std::string>>();

@@ -18,10 +18,14 @@ struct Step {
     std::string ended_at;
     int exit_code = -1;
     pid_t process_group = 0;
+    bool watched = false;   // events.jsonl has the full list of files
     int undoes = 0;      // for an undo: the number of the step it removed
     std::vector<std::string> before_not_saved;   // paths we had no permission to copy
     std::vector<std::string> after_not_saved;
 };
+
+// Creates ~/.saferun if needed, and returns its real path.
+std::string open_data_folder();
 
 // Uses the current folder as the project. Throws if that would be dangerous.
 Project open_project();

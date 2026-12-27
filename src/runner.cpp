@@ -69,6 +69,16 @@ void give_terminal(int tty, pid_t group) {
     _exit(error == ENOENT ? 127 : 126);
 }
 
+// The child waits here until the parent writes one byte into the pipe.
+void wait_for_go(int pipe_end) {
+    char go = 0;
+    ssize_t count;
+    do {
+        count = read(pipe_end, &go, 1);
+    } while (count < 0 && errno == EINTR);
+    if (count != 1) _exit(125);   // SafeRun is gone, so don't start the command
+}
+
 // Waits until the command has ended, and handles Ctrl+Z on the way.
 int wait_for_command(pid_t child, int tty, bool& command_has_terminal) {
     int status = 0;
@@ -109,7 +119,12 @@ bool group_is_alive(pid_t group) {
 
 }  // namespace
 
-RunResult run_command(const std::vector<std::string>& command) {
+RunResult run_command(const std::vector<std::string>& command,
+                      const std::function<void(pid_t group)>& before_start) {
+    int go[2];
+    if (pipe(go) != 0) fail("pipe");
+    for (int end : go) fcntl(end, F_SETFD, FD_CLOEXEC);   // the command must not inherit it
+
     // Text still in the buffer would be copied by fork and printed twice.
     fflush(nullptr);
 
@@ -137,6 +152,8 @@ RunResult run_command(const std::vector<std::string>& command) {
             sigaction(kForwarded[i], &old_actions[i], nullptr);
         }
         sigprocmask(SIG_SETMASK, &old_mask, nullptr);
+        close(go[1]);   // or read would never notice that the parent is gone
+        wait_for_go(go[0]);
         become_command(command);
     }
 
@@ -149,11 +166,17 @@ RunResult run_command(const std::vector<std::string>& command) {
         setpgid(child, child);
         g_command_group = child;
         sigprocmask(SIG_SETMASK, &old_mask, nullptr);
+        if (before_start) before_start(child);
+        // go[0] is still open here on purpose. If the child was killed while it
+        // waited, writing to a pipe without a reader would end SafeRun too.
+        if (write(go[1], "g", 1) != 1) fprintf(stderr, "saferun: write: %s\n", strerror(errno));
         status = wait_for_command(child, tty, command_has_terminal);
         g_command_group = 0;
     }
 
     // Put everything back as it was.
+    close(go[0]);
+    close(go[1]);
     for (int i = 0; i < kForwardedCount; i++) {
         sigaction(kForwarded[i], &old_actions[i], nullptr);
     }

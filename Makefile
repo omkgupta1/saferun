@@ -26,8 +26,15 @@ build/test/%.o: src/%.cpp
 	@mkdir -p build/test
 	$(CXX) $(CXXFLAGS) $(SANITIZE) -MMD -c $< -o $@
 
-test: build/test/saferun
+# Tests of single functions. They use everything except main.cpp.
+build/test/unit_test: tests/unit_test.cpp $(filter-out build/test/main.o,$(TEST_OBJECTS))
+	$(CXX) $(CXXFLAGS) $(SANITIZE) -Isrc $^ -o $@
+
+# None of these need sudo. tests/live_test.sh does, so run that one by hand.
+test: build/test/saferun build/test/unit_test
+	build/test/unit_test --minimal
 	SAFERUN=$(CURDIR)/build/test/saferun bash tests/phase1_test.sh
+	SAFERUN=$(CURDIR)/build/test/saferun bash tests/phase2_test.sh
 
 clean:
 	rm -rf build

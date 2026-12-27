@@ -2,39 +2,7 @@
 # Tests for save, run and undo. Run them with: make test
 # Every test gets its own new folder inside ~/saferun-test.
 
-TESTS=$(cd "$(dirname "$0")" && pwd) || exit 1
-SAFERUN=${SAFERUN:-$TESTS/../build/saferun}
-[ -x "$SAFERUN" ] || { echo "Build SafeRun first: make"; exit 1; }
-passed=0
-failed=0
-
-# The output of every test stays here, so you can read it later.
-RESULTS="$TESTS/../build/test-results/$$"
-mkdir -p "$RESULTS" || exit 1
-
-# Runs one test function in a subshell, so its folder and settings end with it.
-run_test() {
-  # Not inside an "if": bash would then ignore set -e, and failed checks with it.
-  ( source "$TESTS/safe_test_dir.sh"; set -e; "$1" ) > "$RESULTS/$1.out" 2>&1
-  echo $? > "$RESULTS/$1.code"
-}
-
-show_result() {
-  if [ "$(cat "$RESULTS/$1.code")" = 0 ]; then
-    echo "ok    $1"; passed=$((passed + 1))
-  else
-    echo "FAIL  $1"; sed 's/^/        /' "$RESULTS/$1.out"; failed=$((failed + 1))
-  fi
-}
-
-die() { echo "problem: $*"; exit 1; }
-
-# Runs a command and checks its exit code.
-expect_code() {
-  local wanted=$1 code=0; shift
-  "$@" || code=$?
-  [ "$code" = "$wanted" ] || die "expected exit code $wanted, got $code: $*"
-}
+source "$(dirname "$0")/test_lib.sh"
 
 make_files() {
   echo "v1" > a.txt
@@ -253,17 +221,5 @@ ALL_TESTS="passes_on_exit_codes keeps_standard_output_clean passes_arguments_unc
   never_follows_links_out_of_the_project does_not_write_through_a_link_you_made_later
   refuses_dangerous_folders does_not_start_without_a_full_copy no_undo_while_a_step_runs"
 
-# Give test names to run only those: bash tests/phase1_test.sh undoes_everything
-[ $# -gt 0 ] || set -- $ALL_TESTS
-
-# Each test has its own folder, so they can run side by side, six at a time.
-running=0
-for name in "$@"; do
-  run_test "$name" &
-  running=$((running + 1))
-  if [ "$running" = 6 ]; then wait; running=0; fi
-done
-wait
-for name in "$@"; do show_result "$name"; done
-echo "$passed passed, $failed failed"
-[ "$failed" = 0 ]
+# To run only some: bash tests/phase1_test.sh undoes_everything
+run_all "$@"
