@@ -37,20 +37,6 @@ std::string data_home() {
     return base + "/.saferun";
 }
 
-// True if `inside` is the folder `outer`, or is somewhere below it. It asks the
-// file system if two paths are the same folder. Comparing text is not enough,
-// because /Users/om and /users/OM can be the same folder on a Mac.
-bool contains(const fs::path& outer, const fs::path& inside) {
-    std::error_code error;
-    fs::path current = fs::canonical(inside, error);
-    if (error) return false;
-    while (true) {
-        if (fs::equivalent(current, outer, error)) return true;
-        if (current == current.parent_path()) return false;
-        current = current.parent_path();
-    }
-}
-
 // Turns a path into a short number (FNV-1a), so that two projects with the same
 // name get different folders. It isn't secret. project.txt catches a collision.
 std::string short_hash(const std::string& text) {
@@ -59,6 +45,48 @@ std::string short_hash(const std::string& text) {
     char result[7];
     snprintf(result, sizeof result, "%06llx", static_cast<unsigned long long>(hash & 0xffffff));
     return result;
+}
+
+// A step folder has a name made only of digits. Returns 0 for anything else.
+int step_number(const std::string& name) {
+    if (name.empty() || name.size() > 9) return 0;
+    if (!std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) return 0;
+    return std::stoi(name);
+}
+
+std::vector<int> step_numbers(const Project& project) {
+    std::vector<int> numbers;
+    for (const auto& item : fs::directory_iterator(project.data + "/steps")) {
+        int number = step_number(item.path().filename().string());
+        if (number > 0) numbers.push_back(number);
+    }
+    std::sort(numbers.begin(), numbers.end());
+    return numbers;
+}
+
+}  // namespace
+
+std::vector<std::string> home_folders() {
+    std::vector<std::string> folders;
+    const char* home = getenv("HOME");
+    // Both, because the variable HOME can be changed.
+    for (const std::string& folder : {std::string(home ? home : ""), home_from_system()}) {
+        if (!folder.empty()) folders.push_back(folder);
+    }
+    return folders;
+}
+
+// It asks the file system if two paths are the same folder. Comparing text is not
+// enough, because /Users/om and /users/OM can be the same folder on a Mac.
+bool folder_contains(const std::string& outer, const std::string& inside) {
+    std::error_code error;
+    fs::path current = fs::weakly_canonical(inside, error);   // the part that exists becomes real
+    if (error) return false;
+    while (true) {
+        if (current == outer || fs::equivalent(current, outer, error)) return true;
+        if (current == current.parent_path()) return false;
+        current = current.parent_path();
+    }
 }
 
 // Writes a temporary file and renames it. A crash leaves the old file or the
@@ -90,25 +118,6 @@ void write_file(const std::string& path, const std::string& text) {
     if (rename(temporary.c_str(), path.c_str()) != 0) fail("rename " + temporary);
 }
 
-// A step folder has a name made only of digits. Returns 0 for anything else.
-int step_number(const std::string& name) {
-    if (name.empty() || name.size() > 9) return 0;
-    if (!std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= '0' && c <= '9'; })) return 0;
-    return std::stoi(name);
-}
-
-std::vector<int> step_numbers(const Project& project) {
-    std::vector<int> numbers;
-    for (const auto& item : fs::directory_iterator(project.data + "/steps")) {
-        int number = step_number(item.path().filename().string());
-        if (number > 0) numbers.push_back(number);
-    }
-    std::sort(numbers.begin(), numbers.end());
-    return numbers;
-}
-
-}  // namespace
-
 void make_folder(const std::string& path) {
     if (mkdir(path.c_str(), 0700) == 0) return;
     int error = errno;
@@ -128,16 +137,15 @@ Project open_project() {
     project.root = fs::canonical(fs::current_path()).string();
 
     // Check the home folder before we create or copy anything.
-    const char* home = getenv("HOME");
-    for (const std::string& folder : {std::string(home ? home : ""), home_from_system()}) {
-        if (!folder.empty() && contains(project.root, folder)) {
+    for (const std::string& home : home_folders()) {
+        if (folder_contains(project.root, home)) {
             throw std::runtime_error("refusing to run in " + project.root +
                                      ", because it contains your whole home folder. Go into a project folder first");
         }
     }
 
     std::string data = open_data_folder();
-    if (contains(project.root, data) || contains(data, project.root)) {
+    if (folder_contains(project.root, data) || folder_contains(data, project.root)) {
         throw std::runtime_error("refusing to run in " + project.root +
                                  ", because SafeRun keeps its own data there");
     }
@@ -184,6 +192,16 @@ std::string step_folder(const Project& project, int number) {
     return project.data + "/steps/" + name;
 }
 
+std::string copy_folder_of(const Project& project, const Step& step, size_t place, const std::string& when) {
+    std::string folder = step_folder(project, step.number);
+    return place == 0 ? folder + "/" + when : folder + "/outside/" + std::to_string(place) + "/" + when;
+}
+
+void make_copy_folder(const Project& project, const Step& step, size_t place) {
+    make_folder(step_folder(project, step.number) + "/outside");
+    make_folder(step_folder(project, step.number) + "/outside/" + std::to_string(place));
+}
+
 std::string time_now() {
     time_t now = time(nullptr);
     tm parts = {};
@@ -207,11 +225,19 @@ Step create_step(const Project& project, const std::string& kind, const std::vec
     step.state = "started";
     step.command = command;
     step.started_at = time_now();
+    SavedPlace place;
+    place.root = project.root;
+    step.places.push_back(place);
     save_step(project, step);
     return step;
 }
 
 void save_step(const Project& project, const Step& step) {
+    json places = json::array();
+    for (const SavedPlace& place : step.places) {
+        places.push_back({{"root", place.root}, {"only", place.only},
+                          {"before_not_saved", place.before_not_saved}, {"after_not_saved", place.after_not_saved}});
+    }
     json data = {
         {"version", 1},
         {"step", step.number},
@@ -224,8 +250,8 @@ void save_step(const Project& project, const Step& step) {
         {"process_group", step.process_group},
         {"watched", step.watched},
         {"undoes", step.undoes},
-        {"before_not_saved", step.before_not_saved},
-        {"after_not_saved", step.after_not_saved},
+        {"places", places},
+        {"blocked", step.blocked},
     };
     // A command can contain bytes that are not valid text. Replace them, don't crash.
     write_file(step_folder(project, step.number) + "/meta.json",
@@ -251,8 +277,17 @@ std::vector<Step> load_steps(const Project& project) {
             step.process_group = data.at("process_group");
             step.watched = data.value("watched", false);   // Phase 1 did not write this yet
             step.undoes = data.at("undoes");
-            step.before_not_saved = data.at("before_not_saved").get<std::vector<std::string>>();
-            step.after_not_saved = data.at("after_not_saved").get<std::vector<std::string>>();
+            // Steps from Phase 1 and 2 saved only the project, and have these fields directly in `data`.
+            json places = data.contains("places") ? data["places"] : json::array({data});
+            for (const json& item : places) {
+                SavedPlace place;
+                place.root = item.value("root", project.root);
+                place.only = item.value("only", "");
+                place.before_not_saved = item.at("before_not_saved").get<std::vector<std::string>>();
+                place.after_not_saved = item.at("after_not_saved").get<std::vector<std::string>>();
+                step.places.push_back(place);
+            }
+            step.blocked = data.value("blocked", std::vector<std::string>());
             steps.push_back(step);
         } catch (const json::exception& error) {
             throw std::runtime_error("cannot read " + path + ": " + error.what());

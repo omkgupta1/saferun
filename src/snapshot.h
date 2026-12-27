@@ -35,12 +35,13 @@ struct Change {
 
 // Copies the folder `from` to the new folder `to`. Returns the paths that could
 // not be read. Throws if the copy fails for another reason, such as a full disk.
-std::vector<std::string> save_copy(const std::string& from, const std::string& to);
+// If `only` is given, just that one name inside `from` is copied, if it exists.
+std::vector<std::string> save_copy(const std::string& from, const std::string& to, const std::string& only = "");
 
 // Clones one file or symbolic link. `to` must not exist. Returns false and sets errno.
 bool clone_file(const std::string& from, const std::string& to);
 
-Tree scan(const std::string& root);
+Tree scan(const std::string& root, const std::string& only = "");
 
 // True if both are missing, or both exist with the same kind, permissions and content.
 bool same(const Tree& a, const Tree& b, const std::string& path);

@@ -54,5 +54,22 @@ mkdir slow; for i in $(seq 60); do echo x > "slow/$i"; done
 "$SAFERUN" undo | tail -1
 [ "$(ls slow | wc -l | tr -d ' ')" = 60 ]; report $? "undo brought all 60 back"
 
+echo "5. A file outside the project: is it blocked, and does the live view know it?"
+echo important > "$T/outside/keep.txt"
+missed=0
+for i in $(seq 20); do
+  "$SAFERUN" run -- rm -f "$T/outside/keep.txt" 2> "$T/out" < /dev/null
+  grep -q "^BLOCKED .*outside/keep.txt" "$T/out" || missed=$((missed + 1))
+done
+[ -e "$T/outside/keep.txt" ]; report $? "the file is still there"
+report "$missed" "the live view missed $missed of 20 blocked files"
+
+echo "6. The question: try it yourself."
+echo "      >>> In this window: type o and Enter, then y and Enter."
+"$SAFERUN" run -- sh -c 'echo changed > "$1"' sh "$T/outside/keep.txt"
+[ "$(cat "$T/outside/keep.txt")" = changed ]; report $? "\"once\" opened the file"
+"$SAFERUN" undo | tail -1
+[ "$(cat "$T/outside/keep.txt")" = important ]; report $? "undo brought the outside file back"
+
 echo
 echo "$problems problems. Now press q in window 1, and check that eslogger ends: pgrep -l eslogger"

@@ -15,18 +15,6 @@ make_files() {
   ln -s nowhere broken-link
 }
 
-# Prints type, permissions, name and content or link target of everything here.
-describe() {
-  find . -print | LC_ALL=C sort | while IFS= read -r f; do
-    if [ -L "$f" ]; then echo "link $f -> $(readlink "$f")"
-    elif [ -d "$f" ]; then echo "folder $(stat -f %p "$f") $f"
-    else echo "file $(stat -f %p "$f") $f $(shasum < "$f")"; fi
-  done
-}
-
-save_original() { describe > "$T/original.txt"; }
-expect_original() { describe > "$T/now.txt"; diff "$T/original.txt" "$T/now.txt" || die "not the same as before"; }
-
 # ---------------------------------------------------------------- run
 
 passes_on_exit_codes() {
@@ -110,6 +98,16 @@ undoes_read_only_folders() {
   "$SAFERUN" undo
   expect_original
   chmod -R u+rwx "$T"
+}
+
+# ~/Documents and similar folders have this rule.
+works_in_a_folder_that_may_not_be_deleted() {
+  make_files; save_original
+  chmod +a "everyone deny delete" .
+  "$SAFERUN" run -- rm a.txt
+  "$SAFERUN" undo
+  chmod -N .
+  expect_original
 }
 
 undoes_a_file_that_became_a_folder() {
@@ -216,6 +214,7 @@ no_undo_while_a_step_runs() {
 ALL_TESTS="passes_on_exit_codes keeps_standard_output_clean passes_arguments_unchanged shows_what_changed
   gives_each_step_its_own_number data_is_private_and_has_no_environment term_signal_still_saves_the_step
   warns_about_processes_left_running works_in_a_terminal undoes_everything undoes_permissions undoes_read_only_folders
+  works_in_a_folder_that_may_not_be_deleted
   undoes_a_file_that_became_a_folder undo_can_be_undone skips_steps_that_changed_nothing
   keeps_files_you_edited_later new_files_go_to_the_trash finishes_a_step_after_a_crash
   never_follows_links_out_of_the_project does_not_write_through_a_link_you_made_later

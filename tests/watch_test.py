@@ -9,17 +9,31 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
 SAFERUN = os.environ["SAFERUN"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.getcwd()
-os.environ["FAKE_EVENTS"] = os.path.join(os.path.dirname(PROJECT), "fake-events")
+OUTSIDE = os.path.join(os.path.dirname(PROJECT), "outside")
+# The test commands write into this file, and they run inside the lock. So it must be
+# in the temporary folder, which is the one place outside the project that stays open.
+SYSTEM_TEMP = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+TEMP = tempfile.TemporaryDirectory(dir=SYSTEM_TEMP, prefix="saferun-test-")
+os.environ["FAKE_EVENTS"] = os.path.join(TEMP.name, "fake-events")
 os.environ["SAFERUN_EVENT_SOURCE"] = os.path.join(HERE, "fake_eslogger.py")
 
 # For the test commands: say KIND PATH [EXTRA]. The shell is the first process of the step.
 SAY = 'say() { echo "$1|$$|$$|$PWD/$2|$3" >> "$FAKE_EVENTS"; }; '
+
+
+def read_terminal(terminal):
+    """Returns "" when the program has ended. macOS tells us in two different ways."""
+    try:
+        return os.read(terminal, 65536).decode()
+    except OSError:
+        return ""
 
 
 class Watch:
@@ -35,10 +49,10 @@ class Watch:
         while text not in self.output:
             if not select.select([self.terminal], [], [], max(0, end - time.time()))[0]:
                 sys.exit(f"waited for {text!r}, but only saw:\n{self.output}")
-            try:
-                self.output += os.read(self.terminal, 65536).decode()
-            except OSError:
+            part = read_terminal(self.terminal)
+            if not part:
                 sys.exit(f"watch ended before {text!r}:\n{self.output}")
+            self.output += part
         return self.output
 
     def press(self, key):
@@ -225,6 +239,143 @@ def cleans_up_when_it_ends():
     os.waitpid(watch.pid, 0)
     left = [n for n in os.listdir(os.environ["SAFERUN_HOME"]) if re.search(r"sock|probe", n)]
     assert not left, left
+
+
+# ---------------------------------------------------------------- blocked files
+
+# Tells the fake source about the shell, as eslogger would, and then writes outside.
+WRITE = f'say open a; echo step >> a; echo changed > "{OUTSIDE}/keep.txt"'
+
+
+class Run:
+    """saferun run in a terminal of its own, so it can ask questions."""
+
+    def __init__(self, script):
+        self.pid, self.terminal = pty.fork()
+        if self.pid == 0:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.execv(SAFERUN, [SAFERUN, "run", "--", "sh", "-c", SAY + script])
+        self.output = ""
+        self.position = 0
+
+    def answer(self, question, key):
+        """Waits for the question after the last one, then types the answer."""
+        end = time.time() + 15
+        while question not in self.output[self.position:]:
+            if not select.select([self.terminal], [], [], max(0, end - time.time()))[0]:
+                sys.exit(f"waited for {question!r}, but only saw:\n{self.output}")
+            part = read_terminal(self.terminal)
+            if not part:
+                sys.exit(f"run ended before {question!r}:\n{self.output}")
+            self.output += part
+        self.position = self.output.index(question, self.position) + len(question)
+        os.write(self.terminal, (key + "\n").encode())
+
+    def end(self):
+        while part := read_terminal(self.terminal):
+            self.output += part
+        return os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
+
+
+def text(path):
+    return open(path).read()
+
+
+def prepare_outside():
+    open(f"{OUTSIDE}/keep.txt", "w").write("important\n")
+    open("a", "w").write("start\n")
+
+
+def shows_blocked_files():
+    prepare_outside()
+    watch = Watch()
+    for i in range(1, 6):
+        code, errors = run(WRITE)
+        output = watch.wait_for(f"Step {i} ended.")
+        assert output.count(f"BLOCKED {OUTSIDE}/keep.txt   (outside the project)") == i, output
+        assert code != 0 and f"BLOCKED   {OUTSIDE}/keep.txt" in errors and "saferun allow" in errors, errors
+        assert last_step()[0]["blocked"] == [f"{OUTSIDE}/keep.txt"]
+    assert text(f"{OUTSIDE}/keep.txt") == "important\n"
+    assert watch.quit() == 0
+
+
+def no_changes_nothing():
+    prepare_outside()
+    watch = Watch()
+    step = Run(WRITE)
+    step.answer("[n] no", "n")
+    assert step.end() != 0
+    assert text(f"{OUTSIDE}/keep.txt") == "important\n"
+    assert last_step()[0]["step"] == 1
+    assert watch.quit() == 0
+
+
+def once_runs_again_and_locks_again():
+    prepare_outside()
+    watch = Watch()
+    step = Run(WRITE)
+    step.answer("[o] once", "o")
+    step.answer("run it again?", "y")
+    assert step.end() == 0, step.output
+    assert text(f"{OUTSIDE}/keep.txt") == "changed\n"
+    assert text("a") == "start\nstep\n", "the first try was not undone before the second one"
+    # Undo works outside the project too.
+    assert subprocess.run([SAFERUN, "undo"], stdin=subprocess.DEVNULL).returncode == 0
+    assert text(f"{OUTSIDE}/keep.txt") == "important\n" and text("a") == "start\n"
+    # The next step is locked again.
+    assert run(WRITE)[0] != 0
+    assert text(f"{OUTSIDE}/keep.txt") == "important\n"
+    assert watch.quit() == 0
+
+
+def always_is_remembered():
+    prepare_outside()
+    watch = Watch()
+    step = Run(WRITE)
+    step.answer(f"[a] always allow {OUTSIDE}", "a")
+    step.answer("run it again?", "y")
+    assert step.end() == 0, step.output
+    assert run(WRITE)[0] == 0
+    listed = subprocess.run([SAFERUN, "allow", "--list"], capture_output=True, text=True).stdout
+    assert listed == OUTSIDE + "\n", listed
+    assert watch.quit() == 0
+
+
+def never_offers_the_home_folder():
+    """A file directly in the home folder can be allowed once, but never its folder."""
+    prepare_outside()
+    os.environ["HOME"] = OUTSIDE
+    watch = Watch()
+    step = Run(WRITE)
+    step.answer("[o] once", "a")   # "a" isn't offered, so it must do nothing
+    assert step.end() != 0
+    assert "always" not in step.output, step.output
+    assert text(f"{OUTSIDE}/keep.txt") == "important\n"
+    assert watch.quit() == 0
+
+
+def saved_copies_stay_locked_in_an_open_folder():
+    """The temporary folder is open for commands, but never the saved copies in it."""
+    data = os.path.join(TEMP.name, "data")
+    os.environ["SAFERUN_HOME"] = data
+    open("a.txt", "w").write("hello\n")
+    assert run("rm a.txt")[0] == 0
+    # The folder next to it can be changed, so the temporary folder is really open.
+    assert run(f'echo x > "{TEMP.name}/neighbour"')[0] == 0
+    assert run(f'rm -rf "{data}"')[0] != 0
+    assert run(f'mv "{data}" "{data}-moved"')[0] != 0
+    assert subprocess.run([SAFERUN, "undo"], stdin=subprocess.DEVNULL).returncode == 0
+    assert text("a.txt") == "hello\n"
+
+
+def commands_cannot_talk_to_the_live_view():
+    """Otherwise a command could send false messages, for example that a step started."""
+    watch = Watch()
+    connect = "import os, socket; socket.socket(socket.AF_UNIX).connect(os.environ['SAFERUN_HOME'] + '/watch.sock')"
+    assert subprocess.run(["python3", "-c", connect]).returncode == 0, "it must work without the lock"
+    code, errors = run(f'python3 -c "{connect}"')
+    assert code != 0 and "Operation not permitted" in errors, errors
+    assert watch.quit() == 0
 
 
 globals()[sys.argv[1]]()

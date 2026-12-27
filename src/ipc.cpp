@@ -1,5 +1,6 @@
 #include "ipc.h"
 
+#include "sandbox.h"
 #include "util.h"
 
 #include <cerrno>
@@ -120,7 +121,8 @@ StepStart start_from_message(const std::string& line) {
 
 std::string to_message(const StepSeen& seen) {
     return dump({{"type", "seen"}, {"events", seen.events}, {"lost", seen.lost},
-                 {"not_understood", seen.not_understood}});
+                 {"not_understood", seen.not_understood}, {"knows_blocked", seen.knows_blocked},
+                 {"blocked", seen.blocked}});
 }
 
 std::string marker_name(pid_t group) { return "end-of-group-" + std::to_string(group); }
@@ -161,6 +163,9 @@ bool WatchConnection::start(const StepStart& start) {
 
 std::optional<StepSeen> WatchConnection::finish() {
     std::string marker = start_.folder + "/" + marker_name(start_.group);
+    // Two logs, so two markers with the same name: a blocked attempt to create the
+    // file ends the list of blocked files, and really creating it ends the events.
+    cause_blocked_line(marker);
     int fd = open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return std::nullopt;
     close(fd);
@@ -173,5 +178,7 @@ std::optional<StepSeen> WatchConnection::finish() {
     seen.events = data.value("events", 0L);
     seen.lost = data.value("lost", 0L);
     seen.not_understood = data.value("not_understood", 0L);
+    seen.knows_blocked = data.value("knows_blocked", false);
+    seen.blocked = data.value("blocked", std::vector<std::string>());
     return seen;
 }

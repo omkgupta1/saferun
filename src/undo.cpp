@@ -1,5 +1,6 @@
 #include "undo.h"
 
+#include "diff.h"
 #include "snapshot.h"
 #include "util.h"
 
@@ -24,8 +25,8 @@ std::string parent_of(const std::string& path) {
 // others: it is reported, and the undo goes on.
 class Restorer {
 public:
-    Restorer(const Project& project, const Tree& before, const Tree& now, std::string trash)
-        : root_(project.root), before_(before), now_(now), trash_(std::move(trash)) {}
+    Restorer(std::string root, const Tree& before, const Tree& now, std::string trash)
+        : root_(std::move(root)), before_(before), now_(now), trash_(std::move(trash)) {}
 
     void restore(const std::vector<std::string>& paths) {
         for (const std::string& path : paths) open_changed_folder(path);
@@ -163,11 +164,15 @@ private:
     int counter_ = 0;
 };
 
-// SafeRun was stopped before it could save "after". No later step has changed the
-// project through SafeRun, so a copy of the project as it is now takes its place.
+// SafeRun was stopped before it could save "after". No later step has changed these
+// places through SafeRun, so a copy of them as they are now takes its place.
 void finish_step(const Project& project, Step& step) {
-    std::string after = step_folder(project, step.number) + "/after";
-    if (!std::filesystem::exists(after)) step.after_not_saved = save_copy(project.root, after);
+    printf("Step %d did not finish. Using the files as they are now as its result.\n", step.number);
+    for (size_t i = 0; i < step.places.size(); i++) {
+        std::string after = copy_folder_of(project, step, i, "after");
+        if (std::filesystem::exists(after)) continue;
+        step.places[i].after_not_saved = save_copy(step.places[i].root, after, step.places[i].only);
+    }
     step.state = "done";
     step.ended_at = time_now();
     save_step(project, step);
@@ -184,72 +189,123 @@ bool edited_later(const Tree& before, const Tree& after, const Tree& now, const 
     return !same(after, now, path);
 }
 
+// What to do in one place.
+struct Plan {
+    Tree before;
+    Tree now;
+    std::vector<std::string> paths;
+};
+
+struct Result {
+    bool changed_nothing = false;   // the step itself had no changes
+    int kept = 0;
+    int problems = 0;
+};
+
+// Decides which paths of one place are put back. Changes no files.
+Plan plan_place(const Project& project, const Step& step, size_t place, const AskUser& ask, Result& result) {
+    PlaceDiff diff = compare_place(project, step, place);
+    Plan plan;
+    plan.now = scan(step.places[place].root, step.places[place].only);
+    if (!diff.changes.empty()) result.changed_nothing = false;
+
+    for (const Change& change : diff.changes) {
+        std::string shown = shown_path(step, place, change.path);
+        if (change.kind == ChangeKind::unknown) {
+            printf("  UNKNOWN   %s   there is no saved copy\n", shown.c_str());
+            result.kept++;
+        } else if (same(diff.before, plan.now, change.path) && !plan.now.is_unreadable(change.path)) {
+            continue;   // it is already as it was before the step
+        } else if (edited_later(diff.before, diff.after, plan.now, change.path) && !ask(shown)) {
+            printf("  KEPT      %s   you changed it after step %d\n", shown.c_str(), step.number);
+            result.kept++;
+        } else {
+            plan.paths.push_back(change.path);
+        }
+    }
+    plan.before = std::move(diff.before);
+    return plan;
+}
+
+// The caller holds the exclusive lock.
+Result undo_one(const Project& project, Step& step, const AskUser& ask) {
+    if (step.state != "done") finish_step(project, step);
+
+    // First decide everything, then change files.
+    Result result;
+    result.changed_nothing = true;
+    std::vector<Plan> plans;
+    size_t count = 0;
+    for (size_t i = 0; i < step.places.size(); i++) {
+        plans.push_back(plan_place(project, step, i, ask, result));
+        count += plans.back().paths.size();
+    }
+    if (result.changed_nothing) return result;
+    if (count == 0) {
+        printf("Step %d: nothing to put back.\n", step.number);
+        return result;
+    }
+
+    // An undo is a step too. So it can be undone, and nothing it overwrites is lost.
+    Step undo = create_step(project, "undo", {});
+    undo.undoes = step.number;
+    undo.places = step.places;
+    for (size_t i = 0; i < undo.places.size(); i++) {
+        SavedPlace& place = undo.places[i];
+        if (i > 0) make_copy_folder(project, undo, i);
+        place.after_not_saved.clear();
+        place.before_not_saved = save_copy(place.root, copy_folder_of(project, undo, i, "before"), place.only);
+    }
+    save_step(project, undo);
+
+    std::string trash = project.data + "/trash/" + std::to_string(undo.number);
+    for (size_t i = 0; i < plans.size(); i++) {
+        Restorer restorer(step.places[i].root, plans[i].before, plans[i].now,
+                          i == 0 ? trash : trash + "-outside-" + std::to_string(i));
+        restorer.restore(plans[i].paths);
+        result.problems += restorer.problems();
+    }
+
+    for (size_t i = 0; i < undo.places.size(); i++) {
+        SavedPlace& place = undo.places[i];
+        place.after_not_saved = save_copy(place.root, copy_folder_of(project, undo, i, "after"), place.only);
+    }
+    undo.exit_code = result.problems == 0 ? 0 : 1;
+    undo.ended_at = time_now();
+    undo.state = "done";
+    save_step(project, undo);
+
+    printf("Undid step %d: %zu paths, %d kept, %d problems. This undo is step %d.\n", step.number, count,
+           result.kept, result.problems, undo.number);
+    return result;
+}
+
+bool can_be_undone(const Project& project, const Step& step) {
+    return step.state != "not started" && std::filesystem::exists(copy_folder_of(project, step, 0, "before"));
+}
+
 }  // namespace
 
 int undo_last_step(const Project& project, const AskUser& ask) {
     ProjectLock lock(project, ProjectLock::Mode::exclusive);
     std::vector<Step> steps = load_steps(project);
-
     for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
-        std::string folder = step_folder(project, step->number);
-        if (step->state == "not started" || !std::filesystem::exists(folder + "/before")) continue;
-        if (step->state != "done") {
-            printf("Step %d did not finish. Using the project as it is now as its result.\n", step->number);
-            finish_step(project, *step);
-        }
-
-        Tree before = scan(folder + "/before");
-        Tree after = scan(folder + "/after");
-        before.unreadable.insert(step->before_not_saved.begin(), step->before_not_saved.end());
-        after.unreadable.insert(step->after_not_saved.begin(), step->after_not_saved.end());
-        std::vector<Change> changes = compare(before, after);
-        if (changes.empty()) {
-            printf("Step %d changed nothing, going one step back.\n", step->number);
-            continue;
-        }
-
-        // First decide everything, then change files.
-        Tree now = scan(project.root);
-        std::vector<std::string> paths;
-        int kept = 0;
-        for (const Change& change : changes) {
-            if (change.kind == ChangeKind::unknown) {
-                printf("  UNKNOWN   %s   there is no saved copy\n", printable(change.path).c_str());
-                kept++;
-            } else if (same(before, now, change.path) && !now.is_unreadable(change.path)) {
-                continue;   // it is already as it was before the step
-            } else if (edited_later(before, after, now, change.path) && !ask(change.path)) {
-                printf("  KEPT      %s   you changed it after step %d\n", printable(change.path).c_str(), step->number);
-                kept++;
-            } else {
-                paths.push_back(change.path);
-            }
-        }
-        if (paths.empty()) {
-            printf("Step %d: nothing to put back.\n", step->number);
-            return 0;
-        }
-
-        // An undo is a step too. So it can be undone, and nothing it overwrites is lost.
-        Step undo = create_step(project, "undo", {});
-        std::string undo_folder = step_folder(project, undo.number);
-        undo.undoes = step->number;
-        undo.before_not_saved = save_copy(project.root, undo_folder + "/before");
-        save_step(project, undo);
-
-        Restorer restorer(project, before, now, project.data + "/trash/" + std::to_string(undo.number));
-        restorer.restore(paths);
-
-        undo.after_not_saved = save_copy(project.root, undo_folder + "/after");
-        undo.exit_code = restorer.problems() == 0 ? 0 : 1;
-        undo.ended_at = time_now();
-        undo.state = "done";
-        save_step(project, undo);
-
-        printf("Undid step %d: %zu paths, %d kept, %d problems. This undo is step %d.\n", step->number,
-               paths.size(), kept, restorer.problems(), undo.number);
-        return undo.exit_code;
+        if (!can_be_undone(project, *step)) continue;
+        Result result = undo_one(project, *step, ask);
+        if (!result.changed_nothing) return result.problems == 0 ? 0 : 1;
+        printf("Step %d changed nothing, going one step back.\n", step->number);
     }
     printf("There is no step to undo.\n");
     return 0;
+}
+
+bool undo_step(const Project& project, int number, const AskUser& ask) {
+    ProjectLock lock(project, ProjectLock::Mode::exclusive);
+    for (Step& step : load_steps(project)) {
+        if (step.number != number) continue;
+        if (!can_be_undone(project, step)) return false;
+        Result result = undo_one(project, step, ask);
+        return result.kept == 0 && result.problems == 0;
+    }
+    return false;
 }

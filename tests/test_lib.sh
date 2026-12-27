@@ -35,6 +35,18 @@ expect_code() {
   [ "$code" = "$wanted" ] || die "expected exit code $wanted, got $code: $*"
 }
 
+# Prints type, permissions, name and content or link target of everything here.
+describe() {
+  find . -print | LC_ALL=C sort | while IFS= read -r f; do
+    if [ -L "$f" ]; then echo "link $f -> $(readlink "$f")"
+    elif [ -d "$f" ]; then echo "folder $(stat -f %p "$f") $f"
+    else echo "file $(stat -f %p "$f") $f $(shasum < "$f")"; fi
+  done
+}
+
+save_original() { describe > "$T/original.txt"; }
+expect_original() { describe > "$T/now.txt"; diff "$T/original.txt" "$T/now.txt" || die "not the same as before"; }
+
 # Runs the tests you name, or all of them.
 run_all() {
   [ $# -gt 0 ] || set -- $ALL_TESTS

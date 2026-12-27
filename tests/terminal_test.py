@@ -28,9 +28,12 @@ def read_until(terminal, text, seconds=15):
         if not ready:
             sys.exit(f"waited for {text!r}, but only saw {output!r}")
         try:
-            output += os.read(terminal, 4096)
+            part = os.read(terminal, 4096)
         except OSError:
+            part = b""
+        if not part:   # macOS says in two different ways that the program has ended
             sys.exit(f"the program ended before {text!r}: {output!r}")
+        output += part
     return output
 
 

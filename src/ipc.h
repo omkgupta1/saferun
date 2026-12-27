@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <sys/types.h>
+#include <vector>
 
 // A pipe or socket carries bytes, not lines. This collects the bytes and gives
 // back whole lines. An unfinished line waits here for the rest.
@@ -35,6 +36,8 @@ struct StepSeen {
     long events = 0;
     long lost = 0;             // gaps in the numbers that eslogger gives its events
     long not_understood = 0;   // lines that didn't look as expected
+    bool knows_blocked = false;          // false if the kernel's log can't be read
+    std::vector<std::string> blocked;    // outside files that the lock protected
 };
 std::string to_message(const StepSeen& seen);
 

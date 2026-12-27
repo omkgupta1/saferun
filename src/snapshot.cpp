@@ -34,11 +34,11 @@ std::optional<std::vector<std::string>> list_names(const std::string& folder) {
 }
 
 void copy_folder(const std::string& from, const std::string& to, const std::string& path,
-                 std::vector<std::string>& not_saved) {
+                 std::vector<std::string>& not_saved, const std::string& only = "") {
     std::string source = path.empty() ? from : from + "/" + path;
     std::string target = path.empty() ? to : to + "/" + path;
 
-    auto names = list_names(source);
+    auto names = only.empty() ? list_names(source) : std::vector<std::string>{only};
     if (!names) {
         if (errno == ENOENT && !path.empty()) return;   // it was deleted while we were copying
         if (!no_permission(errno)) fail("opendir " + source);
@@ -67,7 +67,9 @@ void copy_folder(const std::string& from, const std::string& to, const std::stri
         // Sockets and pipes hold no data on disk, so there is nothing to save.
     }
 
-    if (copyfile(source.c_str(), target.c_str(), nullptr, COPYFILE_METADATA) != 0) {
+    // The top folder gets no access rules (ACLs). Folders such as ~/Documents have the
+    // rule "nobody may delete or rename this", and we still have to rename our copy.
+    if (path.empty() || copyfile(source.c_str(), target.c_str(), nullptr, COPYFILE_METADATA) != 0) {
         // Some extended attributes are protected. The permissions are what we need most.
         struct stat info;
         if (lstat(source.c_str(), &info) != 0) return;
@@ -82,8 +84,9 @@ std::string read_link(const std::string& path) {
     return std::string(buffer, static_cast<size_t>(length));
 }
 
-void scan_folder(Tree& tree, const std::string& path) {
-    auto names = list_names(path.empty() ? tree.root : tree.root + "/" + path);
+void scan_folder(Tree& tree, const std::string& path, const std::string& only = "") {
+    auto names = only.empty() ? list_names(path.empty() ? tree.root : tree.root + "/" + path)
+                              : std::vector<std::string>{only};
     if (!names) {
         if (errno == ENOENT && !path.empty()) return;
         if (path.empty() || !no_permission(errno)) fail("opendir " + tree.root + "/" + path);
@@ -155,14 +158,14 @@ bool clone_file(const std::string& from, const std::string& to) {
     return copyfile(from.c_str(), to.c_str(), nullptr, COPYFILE_CLONE | COPYFILE_ACL) == 0;
 }
 
-std::vector<std::string> save_copy(const std::string& from, const std::string& to) {
+std::vector<std::string> save_copy(const std::string& from, const std::string& to, const std::string& only) {
     // Copy under another name first. If "before" or "after" exists, it is complete.
     std::string partial = to + ".partial";
     struct stat info;
     while (lstat(partial.c_str(), &info) == 0) partial += "x";   // left over from a crash
 
     std::vector<std::string> not_saved;
-    copy_folder(from, partial, "", not_saved);
+    copy_folder(from, partial, "", not_saved, only);
     if (!not_saved.empty() && not_saved[0] == ".") {
         errno = EACCES;
         fail("opendir " + from);
@@ -171,10 +174,10 @@ std::vector<std::string> save_copy(const std::string& from, const std::string& t
     return not_saved;
 }
 
-Tree scan(const std::string& root) {
+Tree scan(const std::string& root, const std::string& only) {
     Tree tree;
     tree.root = root;
-    scan_folder(tree, "");
+    scan_folder(tree, "", only);
     return tree;
 }
 

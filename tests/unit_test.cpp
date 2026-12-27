@@ -5,6 +5,7 @@
 #include "control.h"
 #include "events.h"
 #include "ipc.h"
+#include "sandbox.h"
 
 #include <algorithm>
 #include <csignal>
@@ -114,6 +115,32 @@ TEST_CASE("dangerous process groups are refused") {
     }
     start.group = 4567;
     CHECK(start_from_message(to_message(start)).group == 4567);
+}
+
+TEST_CASE("lines about blocked files in the kernel's log") {
+    auto path = [](const std::string& message) {
+        auto blocked = parse_blocked(R"({"eventMessage":")" + message + R"("})");
+        return blocked ? std::to_string(blocked->pid) + " " + blocked->path : "nothing";
+    };
+    CHECK(path("Sandbox: rm(45530) deny(1) file-write-unlink /Users/om/a.txt") == "45530 /Users/om/a.txt");
+    CHECK(path("Sandbox: ln(7) deny(1) file-link /p/a (1) deny(2) b") == "7 /p/a (1) deny(2) b");
+    CHECK(path("Sandbox: My App (x)(12) deny(1) file-write-create /p") == "12 /p");
+    CHECK(path("Sandbox: x(1) deny(1) file-read-data /p") == "nothing");
+    CHECK(path("Sandbox: x(1) deny(1) mach-lookup com.apple.x") == "nothing");
+    CHECK(path("3 duplicate reports for Sandbox: rm(1) deny(1) file-write-unlink /p") == "nothing");
+    CHECK(path("Sandbox: ") == "nothing");
+    CHECK_FALSE(parse_blocked("Filtering the log data using ..."));
+}
+
+TEST_CASE("the lock: our own folder comes last, because the last rule wins") {
+    std::string rules = lock_rules(2);
+    CHECK(rules.find("ALLOWED1") != std::string::npos);
+    CHECK(rules.find("ALLOWED2") == std::string::npos);
+    CHECK(rules.rfind("(allow ") < rules.find("(deny file-write* (subpath (param \"DATA\")))"));
+    // A path never becomes a part of the rules, whatever it contains.
+    std::string strange = "/p/\") (allow file-write*) (\"";
+    auto command = locked_command({"ls"}, {strange, "/data", {strange}});
+    CHECK(command[2] == lock_rules(1));
 }
 
 TEST_CASE("the automatic pause") {

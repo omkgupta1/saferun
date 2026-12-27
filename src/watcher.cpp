@@ -3,6 +3,7 @@
 #include "control.h"
 #include "events.h"
 #include "ipc.h"
+#include "sandbox.h"
 #include "util.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -29,6 +31,8 @@ namespace {
 
 const char* const kProbeName = "saferun-probe-";
 const int kLinesPerFolder = 5;
+const size_t kMaxBlocked = 200;
+using clock_type = std::chrono::steady_clock;
 
 volatile sig_atomic_t g_stop = 0;
 void request_stop(int) { g_stop = 1; }
@@ -72,6 +76,7 @@ class WatchedStep {
 public:
     WatchedStep(StepStart info, int client, const WatchOptions& options)
         : info_(std::move(info)), client_(client), limit_(options.max_deletes_per_second, options.max_deletes_per_step) {
+        all_processes_.insert(info_.group);
         processes_.insert(info_.group);   // the first process has the same number as its group
         std::string path = info_.folder + "/events.jsonl";
         log_.open(path);
@@ -98,7 +103,7 @@ public:
     }
 
     bool is_end(const FileEvent& event) const {
-        return event.action == Action::create && event.path == info_.folder + "/" + marker_name(info_.group);
+        return event.action == Action::create && is_marker(event.path);
     }
 
     void handle(const FileEvent& event) {
@@ -106,6 +111,7 @@ public:
         if (event.group != info_.group && !processes_.count(event.pid)) return;
         if (event.action == Action::fork) {
             processes_.insert(event.child);
+            all_processes_.insert(event.child);
             return;
         }
         if (event.action == Action::exit) {
@@ -113,12 +119,34 @@ public:
             return;
         }
         processes_.insert(event.pid);
+        all_processes_.insert(event.pid);
 
         if (is_device(event.path) || (event.action == Action::read && is_system(event.path))) return;
         log_ << event_to_json(event) << '\n';
         seen_.events++;
         show(event);
         count_deletes(event);
+    }
+
+    // Was this process ever a part of the step? It may have ended already.
+    bool knows_process(pid_t pid) const { return all_processes_.count(pid) > 0; }
+
+    void add_blocked(const std::string& path) {
+        if (seen_.blocked.size() >= kMaxBlocked || !blocked_.insert(path).second) return;
+        seen_.blocked.push_back(path);
+        if (blocked_.size() <= 10) printf("  BLOCKED %s\n", short_path(path).c_str());
+        if (blocked_.size() == 11) printf("  BLOCKED more files, \"saferun run\" shows them at the end\n");
+    }
+
+    // The end needs two markers: one from eslogger, and one from the kernel's log.
+    bool is_marker(const std::string& path) const { return path == info_.folder + "/" + marker_name(info_.group); }
+    void end_of_blocked() { seen_.knows_blocked = true; }
+    void end_of_events() { events_ended_at_ = clock_type::now(); }
+    bool waiting_to_finish() const { return events_ended_at_.has_value(); }
+    bool can_finish(bool log_works) const {
+        if (!events_ended_at_) return false;
+        // Normally this takes a few milliseconds. But a line in the log can get lost.
+        return seen_.knows_blocked || !log_works || clock_type::now() - *events_ended_at_ > std::chrono::seconds(1);
     }
 
     void add_problem() { seen_.not_understood++; }
@@ -222,7 +250,10 @@ private:
     StepStart info_;
     int client_;
     std::ofstream log_;
-    std::set<pid_t> processes_;
+    std::set<pid_t> processes_;       // alive
+    std::set<pid_t> all_processes_;   // alive or ended
+    std::set<std::string> blocked_;
+    std::optional<clock_type::time_point> events_ended_at_;
     std::map<Action, std::set<std::string>> paths_;
     std::map<std::pair<Action, std::string>, int> shown_;
     std::set<std::string> created_;
@@ -249,21 +280,9 @@ bool run_and_wait(std::vector<const char*> args) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-// Starts eslogger and returns the end of the pipe where its lines arrive.
-// Only eslogger runs as admin. SafeRun itself keeps your normal rights.
-int start_source(const std::string& error_file) {
-    std::vector<const char*> args;
-    const char* test_source = getenv("SAFERUN_EVENT_SOURCE");   // tests use a fake one, without sudo
-    if (test_source) {
-        args = {test_source};
-    } else {
-        // Full paths, so that no other program called "sudo" can be started by mistake.
-        if (!run_and_wait({"/usr/bin/sudo", "-v"})) throw std::runtime_error("watching files needs admin rights");
-        args = {"/usr/bin/sudo", "-n", "/usr/bin/eslogger"};
-        for (const std::string& name : event_names()) args.push_back(name.c_str());
-    }
+// Starts a program and returns the end of the pipe where its lines arrive.
+int start_with_pipe(std::vector<const char*> args, const std::string& error_file, pid_t& child) {
     args.push_back(nullptr);
-
     int ends[2];
     if (pipe(ends) != 0) fail("pipe");
     fcntl(ends[0], F_SETFD, FD_CLOEXEC);
@@ -271,7 +290,7 @@ int start_source(const std::string& error_file) {
     int nothing = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (errors < 0 || nothing < 0) fail("open " + error_file);
 
-    pid_t child = fork();
+    child = fork();
     if (child < 0) fail("fork");
     if (child == 0) {
         dup2(nothing, STDIN_FILENO);   // the keyboard belongs to "watch"
@@ -288,6 +307,19 @@ int start_source(const std::string& error_file) {
     return ends[0];
 }
 
+// Starts eslogger. Only eslogger runs as admin. SafeRun itself keeps your normal rights.
+int start_source(const std::string& error_file) {
+    pid_t child = 0;
+    const char* test_source = getenv("SAFERUN_EVENT_SOURCE");   // tests use a fake one, without sudo
+    if (test_source) return start_with_pipe({test_source}, error_file, child);
+
+    // Full paths, so that no other program called "sudo" can be started by mistake.
+    if (!run_and_wait({"/usr/bin/sudo", "-v"})) throw std::runtime_error("watching files needs admin rights");
+    std::vector<const char*> args = {"/usr/bin/sudo", "-n", "/usr/bin/eslogger"};
+    for (const std::string& name : event_names()) args.push_back(name.c_str());
+    return start_with_pipe(args, error_file, child);
+}
+
 // ------------------------------------------------------------------ the event loop
 
 class Watcher {
@@ -296,6 +328,7 @@ public:
 
     ~Watcher() {
         for (auto& client : clients_) close(client->fd);
+        stop_log();
         if (listener_ >= 0) {
             close(listener_);
             unlink(watch_socket_path(data_).c_str());
@@ -310,6 +343,8 @@ public:
         take_lock();
         std::string error_file = data_ + "/eslogger.log";
         source_ = start_source(error_file);
+        log_ = start_with_pipe({"/usr/bin/log", "stream", "--style", "ndjson", "--predicate", blocked_log_filter()},
+                               data_ + "/log-stream.log", log_process_);
 
         struct sigaction action = {};
         action.sa_handler = request_stop;   // no SA_RESTART: poll must wake up
@@ -323,6 +358,11 @@ public:
             fprintf(stderr, "Is Full Disk Access on for this terminal app? "
                             "See System Settings > Privacy & Security > Full Disk Access.\n");
             return 1;
+        }
+
+        if (!log_live_) {
+            stop_log();
+            printf("Blocked files can't be shown, because this Mac doesn't report them. The lock still works.\n");
         }
 
         // Listen only now. A step that starts earlier would miss its first files.
@@ -374,15 +414,19 @@ private:
     // them in the events. This also checks that we still understand its format.
     bool wait_until_live() {
         std::vector<std::string> probes;
+        std::string log_probe = data_ + "/" + kProbeName + "log";
         auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         auto next_probe = std::chrono::steady_clock::now();
-        while (!live_ && !g_stop && std::chrono::steady_clock::now() < end) {
+        while (!(live_ && (log_live_ || log_ < 0)) && !g_stop && std::chrono::steady_clock::now() < end) {
             if (std::chrono::steady_clock::now() >= next_probe) {
-                probes.push_back(create_probe());
+                if (!live_) probes.push_back(create_probe());
+                if (!log_live_) cause_blocked_line(log_probe);
                 next_probe += std::chrono::milliseconds(300);
             }
-            pollfd item = {source_, POLLIN, 0};
-            if (poll(&item, 1, 100) > 0 && !read_events()) break;
+            pollfd items[] = {{source_, POLLIN, 0}, {log_, POLLIN, 0}};
+            if (poll(items, 2, 100) <= 0) continue;
+            if (items[0].revents && !read_events()) return false;
+            if (items[1].revents && !read_log()) stop_log();
         }
         for (const std::string& path : probes) unlink(path.c_str());
         return live_;
@@ -408,17 +452,22 @@ private:
     bool wait_and_handle() {
         std::vector<pollfd> items = {{source_, POLLIN, 0},
                                      {listener_, POLLIN, 0},
-                                     {keyboard_open_ ? STDIN_FILENO : -1, POLLIN, 0}};   // poll skips -1
+                                     {keyboard_open_ ? STDIN_FILENO : -1, POLLIN, 0},   // poll skips -1
+                                     {log_, POLLIN, 0}};
+        const size_t first_client = items.size();
         for (const auto& client : clients_) items.push_back({client->fd, POLLIN, 0});
 
-        if (poll(items.data(), static_cast<nfds_t>(items.size()), 1000) < 0) {
+        bool finishing = std::any_of(steps_.begin(), steps_.end(), [](const auto& s) { return s->waiting_to_finish(); });
+        if (poll(items.data(), static_cast<nfds_t>(items.size()), finishing ? 50 : 1000) < 0) {
             if (errno == EINTR) return true;
             fail("poll");
         }
         // Keys first: "kill" must not wait behind thousands of events.
         if (items[2].revents) read_key();
         if (items[0].revents && !read_events()) return g_stop != 0;
-        for (size_t i = 3; i < items.size(); i++) {
+        if (items[3].revents && !read_log()) stop_log();
+        finish_steps();
+        for (size_t i = first_client; i < items.size(); i++) {
             if (items[i].revents) read_client(items[i].fd);
         }
         if (items[1].revents) {
@@ -446,24 +495,68 @@ private:
             }
             return;
         }
-        for (size_t i = 0; i < steps_.size();) {
-            bool ended = false;
-            if (steps_[i]->may_concern(line)) {
-                try {
-                    for (const FileEvent& event : parse_event(line)) {
-                        ended = ended || steps_[i]->is_end(event);
-                        steps_[i]->handle(event);
-                    }
-                } catch (const std::exception&) {
-                    steps_[i]->add_problem();   // one strange line must not end the live view
+        for (auto& step : steps_) {
+            if (!step->may_concern(line)) continue;
+            try {
+                for (const FileEvent& event : parse_event(line)) {
+                    if (step->is_end(event)) step->end_of_events();
+                    step->handle(event);
                 }
+            } catch (const std::exception&) {
+                step->add_problem();   // one strange line must not end the live view
             }
-            if (ended) {
+        }
+    }
+
+    bool read_log() {
+        if (!log_lines_.read_from(log_)) return false;
+        while (auto line = log_lines_.next()) {
+            auto blocked = parse_blocked(*line);
+            if (!blocked) continue;
+            if (blocked->path == data_ + "/" + kProbeName + "log") log_live_ = true;
+            for (auto& step : steps_) {
+                if (step->is_marker(blocked->path)) step->end_of_blocked();
+            }
+            if (!steps_.empty()) recent_blocked_.push_back({clock_type::now(), *blocked});
+        }
+        return true;
+    }
+
+    // A line in the kernel's log only has a process number. eslogger tells us which
+    // step that process belongs to, and that can arrive a moment later.
+    void match_blocked() {
+        auto now = clock_type::now();
+        for (auto item = recent_blocked_.begin(); item != recent_blocked_.end();) {
+            bool done = now - item->time > std::chrono::seconds(5);
+            for (auto& step : steps_) {
+                if (!step->knows_process(item->file.pid)) continue;
+                step->add_blocked(item->file.path);
+                done = true;
+            }
+            item = done ? recent_blocked_.erase(item) : item + 1;
+        }
+    }
+
+    void finish_steps() {
+        match_blocked();
+        for (size_t i = 0; i < steps_.size();) {
+            if (steps_[i]->can_finish(log_live_)) {
                 steps_[i]->finish();
                 steps_.erase(steps_.begin() + static_cast<long>(i));
             } else {
                 i++;
             }
+        }
+    }
+
+    void stop_log() {
+        if (log_ < 0) return;
+        close(log_);
+        log_ = -1;
+        log_live_ = false;
+        if (log_process_ > 1) {
+            kill(log_process_, SIGTERM);   // it runs as us, so we may end it
+            while (waitpid(log_process_, nullptr, 0) < 0 && errno == EINTR) {}
         }
     }
 
@@ -549,6 +642,15 @@ private:
     bool asked_to_quit_ = false;
     long long last_number_ = -1;
     LineReader events_;
+    struct RecentBlocked {
+        clock_type::time_point time;
+        BlockedFile file;
+    };
+    int log_ = -1;               // the kernel's log, with the lines about blocked files
+    pid_t log_process_ = 0;
+    bool log_live_ = false;
+    LineReader log_lines_;
+    std::deque<RecentBlocked> recent_blocked_;
     std::vector<std::unique_ptr<WatchedStep>> steps_;
     std::vector<std::unique_ptr<Client>> clients_;
 };

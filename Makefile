@@ -35,6 +35,7 @@ test: build/test/saferun build/test/unit_test
 	build/test/unit_test --minimal
 	SAFERUN=$(CURDIR)/build/test/saferun bash tests/phase1_test.sh
 	SAFERUN=$(CURDIR)/build/test/saferun bash tests/phase2_test.sh
+	SAFERUN=$(CURDIR)/build/test/saferun bash tests/phase3_test.sh
 
 clean:
 	rm -rf build
